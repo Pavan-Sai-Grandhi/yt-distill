@@ -2,6 +2,7 @@ import argparse
 import sys
 
 from . import asr, bakeoff, pipeline
+from .timecode import parse_ts
 
 USAGE_EXAMPLES = """examples:
   yt-distill https://www.youtube.com/watch?v=VIDEO_ID
@@ -14,7 +15,7 @@ USAGE_EXAMPLES = """examples:
 
 def _ts(text: str) -> float:
     try:
-        return asr.parse_ts(text)
+        return parse_ts(text)
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
 
@@ -29,7 +30,11 @@ def main(argv: list[str] | None = None) -> int:
 
     d = sub.add_parser("distill", help="video / playlist / channel URL → transcripts + notes")
     d.add_argument("url")
-    d.add_argument("--lang", default="te", help="spoken language: te (default), hi, or any Whisper code; 'auto' detects per chunk (turbo only)")
+    d.add_argument(
+        "--lang",
+        default="te",
+        help="spoken language: te (default), hi, or any Whisper code; 'auto' detects per chunk (turbo only)",
+    )
     d.add_argument("--model", choices=asr.ASR_MODELS, help="ASR model family (default: best for --lang)")
     d.add_argument("--limit", type=int, help="only the first N videos")
     d.add_argument("--from", dest="start", type=_ts, help="single video: start at this time (12:30, 1:02:03 or seconds)")
@@ -51,7 +56,18 @@ def main(argv: list[str] | None = None) -> int:
 
     a = p.parse_args(argv)
     if a.cmd == "distill":
-        return pipeline.run(a.url, a.model, a.lang, a.limit, not a.transcribe_only, a.force, a.dry_run, a.start, a.end)
+        job = pipeline.Job(
+            url=a.url,
+            language=a.lang,
+            model=a.model,
+            limit=a.limit,
+            notes=not a.transcribe_only,
+            force=a.force,
+            dry_run=a.dry_run,
+            start=a.start,
+            end=a.end,
+        )
+        return pipeline.run(job)
     if a.action == "prepare":
         bakeoff.prepare(a.urls, a.start, a.length, a.lang)
     elif a.action == "sheet":

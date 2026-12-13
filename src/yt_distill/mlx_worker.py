@@ -40,9 +40,9 @@ def main() -> None:
     texts = [""] * len(paths)
     order = sorted(range(len(paths)), key=lambda i: Path(paths[i]).stat().st_size)  # similar lengths decode together
     for k in range(0, len(order), BATCH):
-        batch = order[k:k + BATCH]
-        mel = mx.stack([audio.log_mel_spectrogram(read(paths[i]), n_mels=model.dims.n_mels)[:WINDOW_S * 100] for i in batch])
-        for i, r in zip(batch, decoding.decode(model, mel.astype(mx.float16), opts)):
+        batch = order[k : k + BATCH]
+        mel = mx.stack([audio.log_mel_spectrogram(read(paths[i]), n_mels=model.dims.n_mels)[: WINDOW_S * 100] for i in batch])
+        for i, r in zip(batch, decoding.decode(model, mel.astype(mx.float16), opts), strict=True):
             texts[i] = r.text.replace("�", "")  # a multi-byte character split across tokens
         mx.clear_cache()  # MLX keeps freed buffers: ~9 GB on top of the ~5 GB in use, enough to push a 16 GB Mac into swap
     with open(out, "w") as f:

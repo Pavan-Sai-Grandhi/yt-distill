@@ -1,4 +1,9 @@
-"""Speech-to-text via whisper.cpp (Metal). Each model is a ggml file under models/."""
+"""Speech-to-text: VAD → short speech chunks → one of three decoders (MLX, IndicConformer, whisper.cpp).
+
+Telugu costs so many BPE tokens per second that a full 30 s Whisper window overflows the decoder and gets
+truncated, and the Vaani fine-tune loops when decoding with timestamps. So speech is packed into short chunks
+and each is decoded on its own, without timestamps.
+"""
 
 import contextlib
 import fcntl
@@ -9,8 +14,17 @@ import subprocess
 import tempfile
 import wave
 from pathlib import Path
+from typing import TypedDict
 
 from .paths import MODELS
+from .timecode import fmt_ts
+
+
+class Segment(TypedDict):
+    start: float  # seconds into the video
+    end: float
+    text: str
+
 
 # Model family → ggml file per spoken language ("*" = any language, incl. "auto" per chunk).
 ASR_MODELS = {
@@ -20,10 +34,17 @@ ASR_MODELS = {
     "turbo": {"*": "ggml-large-v3-turbo.bin"},  # stock Whisper
     "indic": {},  # AI4Bharat IndicConformer (not whisper.cpp; see indic_worker.py), languages in INDIC_LANGS
 }
-INDIC_LANGS = {"as", "bn", "brx", "doi", "gu", "hi", "kn", "kok", "ks", "mai", "ml", "mni", "mr", "ne", "or", "pa", "sa", "sat", "sd", "ta", "te", "ur"}
-INDIC_ENV = ["uv", "run", "--no-project", "--python", "3.12", "--with", "transformers", "--with", "onnxruntime==1.20.1",
-             "--with", "onnx==1.20.1", "--with", "torch", "--with", "numpy", "python", "-I"]
-MLX_ENV = ["uv", "run", "--no-project", "--python", "3.12", "--with", "mlx-whisper", "python", "-I"]
+INDIC_LANGS = set("as bn brx doi gu hi kn kok ks mai ml mni mr ne or pa sa sat sd ta te ur".split())  # noqa: SIM905
+
+
+def _uv_env(*packages: str) -> list[str]:
+    """A throwaway uv environment for a worker script, so the package itself stays dependency-light."""
+    return ["uv", "run", "--no-project", "--python", "3.12", *(x for p in packages for x in ("--with", p)), "python", "-I"]
+
+
+# onnxruntime/onnx pinned: newer versions reject the Hugging Face cache layout.
+INDIC_ENV = _uv_env("transformers", "onnxruntime==1.20.1", "onnx==1.20.1", "torch", "numpy")
+MLX_ENV = _uv_env("mlx-whisper")
 DEFAULT_MODEL = {"te": "vaani", "hi": "vaani"}  # anything else falls back to turbo
 VAD_MODEL = "ggml-silero-v5.1.2.bin"
 
@@ -65,12 +86,7 @@ def to_wav(src: Path, dst: Path, start: float | None = None, length: float | Non
     )
 
 
-# Telugu costs so many BPE tokens per second that a full 30 s Whisper window overflows the
-# decoder and gets truncated, and the Vaani fine-tune loops when decoding with timestamps.
-# So: VAD → pack speech into short chunks → decode each chunk independently, no timestamps.
-# MLX decodes the chunks in batches (mlx_worker.py); the whisper.cpp fallback decodes one at a time with beam 3.
 CHUNK_MAX_S = 5.0  # longer chunks silently drop speech: Whisper hits its 224-token cap, IndicConformer just stops
-WORKERS = 1  # whisper-cli processes; one already saturates an M4's GPU, more only add model copies
 EDGE_PAD_S = (0.2, 0.4)  # VAD clips word tails; without this the last word of a chunk is lost
 _VAD_LINE = re.compile(r"start = ([\d.]+), end = ([\d.]+)")
 
@@ -90,7 +106,9 @@ def gpu_lock():
 def speech_spans(wav: Path) -> list[tuple[float, float]]:
     out = subprocess.run(
         ["whisper-vad-speech-segments", "-vm", str(MODELS / VAD_MODEL), "-f", str(wav), "-np"],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout
     return [(float(a) / 100, float(b) / 100) for a, b in _VAD_LINE.findall(out)]  # centiseconds
 
@@ -117,46 +135,58 @@ def pack(spans: list[tuple[float, float]], max_len: float | None = None) -> list
     return padded
 
 
-def transcribe(audio: Path, model: str, language: str = "te",
-               cut: tuple[float, float] | None = None, offset: float = 0) -> list[dict]:
-    """Return [{start, end, text}] in seconds, one entry per speech chunk.
-    cut=(start, length) transcribes only that slice of the file; offset is added to every timestamp."""
+def transcribe(
+    audio: Path, model: str, language: str = "te", cut: tuple[float, float] | None = None, offset: float = 0
+) -> list[Segment]:
+    """One segment per speech chunk. cut=(start, length) transcribes only that slice of the file;
+    offset is added to every timestamp (a slice's position in the video)."""
     with gpu_lock(), tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        wav = tmp / "a.wav"
+        wav = Path(tmp) / "a.wav"
         to_wav(audio, wav, *(cut or ()))
         chunks = pack(speech_spans(wav))
-        files = []
-        with wave.open(str(wav)) as w:
-            rate, frames = w.getframerate(), w.readframes(w.getnframes())
-            width = w.getsampwidth()
-        for i, (a, b) in enumerate(chunks):
-            f = tmp / f"c{i:05d}.wav"
-            with wave.open(str(f), "wb") as o:
-                o.setnchannels(1), o.setsampwidth(width), o.setframerate(rate)
-                o.writeframes(frames[int(a * rate) * width:int(b * rate) * width])
-            files.append(f)
-        if model == "indic":
-            texts = _worker("IndicConformer", [*INDIC_ENV, str(model_path("indic", language))], files, language)
-        elif d := mlx_dir(model, language):
-            texts = _worker("MLX", [*MLX_ENV, str(Path(__file__).with_name("mlx_worker.py")), str(d)], files, language)
-        else:
-            texts = _whisper(files, model, language)
+        texts = _decode(_split(wav, chunks), model, language)
         return [
-            {"start": round(offset + a, 2), "end": round(offset + b, 2), "text": t}
-            for (a, b), t in zip(chunks, texts) if t
+            Segment(start=round(offset + a, 2), end=round(offset + b, 2), text=t)
+            for (a, b), t in zip(chunks, texts, strict=True)
+            if t
         ]
 
 
+def _split(wav: Path, chunks: list[tuple[float, float]]) -> list[Path]:
+    """Write each chunk of wav to its own file next to it."""
+    with wave.open(str(wav)) as w:
+        params, frames = w.getparams(), w.readframes(w.getnframes())
+    rate, width = params.framerate, params.sampwidth
+    files = []
+    for i, (a, b) in enumerate(chunks):
+        f = wav.with_name(f"c{i:05d}.wav")
+        with wave.open(str(f), "wb") as out:
+            out.setparams(params)
+            out.writeframes(frames[int(a * rate) * width : int(b * rate) * width])
+        files.append(f)
+    return files
+
+
+def _decode(files: list[Path], model: str, language: str) -> list[str]:
+    """MLX for converted Vaani models (batched, fastest), IndicConformer, else whisper.cpp."""
+    if model == "indic":
+        return _worker("IndicConformer", [*INDIC_ENV, str(model_path("indic", language))], files, language)
+    if d := mlx_dir(model, language):
+        return _worker("MLX", [*MLX_ENV, str(Path(__file__).with_name("mlx_worker.py")), str(d)], files, language)
+    return _whisper(files, model, language)
+
+
 def _whisper(files: list[Path], model: str, language: str) -> list[str]:
-    cmd = ["whisper-cli", "-m", str(model_path(model, language)), "-l", language, "-nt", "-mc", "0", "-bs", "3", "-nf", "-otxt", "-np"]
-    procs = [
-        subprocess.Popen(cmd + [x for f in files[w::WORKERS] for x in ("-f", str(f))],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for w in range(min(WORKERS, len(files)))
-    ]
-    if any(p.wait() for p in procs):
-        raise RuntimeError("whisper-cli failed")
+    """One whisper-cli process, beam 3: a single process already saturates an M4's GPU."""
+    if not files:
+        return []
+    flags = ["-l", language, "-nt", "-mc", "0", "-bs", "3", "-nf", "-otxt", "-np"]
+    inputs = [x for f in files for x in ("-f", str(f))]
+    # Each chunk's text goes to <chunk>.wav.txt. stdout repeats it with split multi-byte characters, so discard it.
+    cmd = ["whisper-cli", "-m", str(model_path(model, language)), *flags, *inputs]
+    out = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if out.returncode != 0:
+        raise RuntimeError(f"whisper-cli failed: {out.stderr.decode(errors='replace').strip()[-500:]}")
     # whisper.cpp can split a multi-byte character across tokens; drop the broken bytes.
     raw = (f.with_suffix(".wav.txt").read_bytes().decode("utf-8", "ignore") for f in files)
     return [" ".join(t.replace("\ufffd", "").split()) for t in raw]
@@ -173,29 +203,23 @@ def _worker(name: str, cmd: list[str], files: list[Path], language: str) -> list
     return [" ".join(t.split()) for t in json.loads(result.read_text())]
 
 
-def quality(segments: list[dict], duration: float | None) -> dict:
+SUSPECT_REPEAT_RATIO = 0.1  # share of segments identical to the previous one: decoder loops
+SUSPECT_CHARS_PER_MIN = 150  # real speech runs ~1,000+; far less means dropped speech
+
+
+def quality(segments: list[Segment], duration: float | None) -> dict:
     """Cheap hallucination signals: repeated segments and text density."""
     texts = [s["text"] for s in segments]
-    repeats = sum(1 for a, b in zip(texts, texts[1:]) if a == b)
-    chars = sum(len(t) for t in texts)
+    repeats = sum(1 for a, b in zip(texts, texts[1:], strict=False) if a == b)
     minutes = (duration or (segments[-1]["end"] if segments else 0)) / 60 or 1
-    q = {"segments": len(texts), "repeat_ratio": round(repeats / max(len(texts), 1), 3), "chars_per_min": round(chars / minutes)}
-    q["suspect"] = q["repeat_ratio"] > 0.1 or q["chars_per_min"] < 150
+    q = {
+        "segments": len(texts),
+        "repeat_ratio": round(repeats / max(len(texts), 1), 3),
+        "chars_per_min": round(sum(map(len, texts)) / minutes),
+    }
+    q["suspect"] = q["repeat_ratio"] > SUSPECT_REPEAT_RATIO or q["chars_per_min"] < SUSPECT_CHARS_PER_MIN
     return q
 
 
-def fmt_ts(seconds: float) -> str:
-    s = int(seconds)
-    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:02d}:{s % 60:02d}"
-
-
-def parse_ts(text: str) -> float:
-    """'750', '12:30' or '1:02:03' → seconds."""
-    parts = text.strip().split(":")
-    if not 1 <= len(parts) <= 3 or not all(p.replace(".", "", 1).isdigit() for p in parts):
-        raise ValueError(f"not a timestamp: {text!r} (use 12:30, 1:02:03 or seconds)")
-    return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
-
-
-def as_text(segments: list[dict]) -> str:
+def as_text(segments: list[Segment]) -> str:
     return "\n".join(f"[{fmt_ts(s['start'])}] {s['text']}" for s in segments)

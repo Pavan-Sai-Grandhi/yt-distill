@@ -49,6 +49,31 @@ uv tool install -e .          # puts `yt-distill` on PATH
 
 The `/distill` skill lives in `skills/distill/SKILL.md`; install it with `ln -s "$PWD/skills/distill" ~/.claude/skills/distill`.
 
+## Code layout
+
+| Module | Role |
+|---|---|
+| `cli.py` | Argument parsing; builds a `pipeline.Job` |
+| `pipeline.py` | Runs a job: per video fetch → transcribe → notes, then playlist synthesis; owns the caching decisions |
+| `youtube.py` | yt-dlp: resolve URLs to videos, download audio (whole or a span), `meta.json` |
+| `asr.py` | Speech to text: model routing, VAD and chunking, the three decoders, quality flags |
+| `distill.py` | Notes via `claude -p`: English-in-English rewrite, per-video notes, playlist synthesis |
+| `paths.py` | Project folders, the `data/<id>/` file layout (`VideoFiles`) and atomic writes |
+| `timecode.py` | `[mm:ss]` formatting and parsing, `Span` (part of a video) |
+| `bakeoff.py` + `bakeoff_sheet.html` | Model comparison: clips, CER scoring, blind review page |
+| `mlx_worker.py`, `indic_worker.py`, `mlx_convert.py` | Run in their own `uv` environments, so the package needs only `yt-dlp` |
+
+Every cache file is written through a temporary file and renamed, so an interrupted run never leaves a half-written file that looks finished.
+
+## Development
+
+```bash
+uv run pytest -q              # unit tests (no models or network needed)
+uv run ruff check . && uv run ruff format --check .
+```
+
+CI runs the same three on every push and pull request (`.github/workflows/ci.yml`).
+
 ## How the speech recognition works, and why
 
 - **Models:** [ARTPARK-IISc/whisper-large-v3-vaani-telugu](https://huggingface.co/ARTPARK-IISc/whisper-large-v3-vaani-telugu) and [-hindi](https://huggingface.co/ARTPARK-IISc/whisper-large-v3-vaani-hindi) (MIT), converted to MLX fp16 (`models/mlx-vaani-<lang>/`, `mlx_convert.py`) and to ggml q8_0 for the `whisper.cpp` fallback, used when the MLX copy is missing.

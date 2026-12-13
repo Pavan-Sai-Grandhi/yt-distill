@@ -1,14 +1,14 @@
 #!/bin/bash
 # Mac resource watchdog for yt-distill jobs (16 GB M4). Prints one line per state change.
 # At "critical" it pauses (SIGSTOP) the offending processes and resumes them (SIGCONT) on recovery:
-#   memory/swap critical → pause GPU/model jobs (whisper-cli, mlx_worker, model-loading python)
+#   memory/swap critical → pause ASR jobs (whisper-cli, mlx_worker, indic_worker)
 #   disk critical        → pause downloads (hf, curl, yt-dlp)
 # Usage: scripts/resource_watch.sh [poll_seconds]
 POLL=${1:-10}
 MEM_WARN=25; MEM_CRIT=12     # % memory free (memory_pressure)
 SWAP_WARN=2048; SWAP_CRIT=6144   # MB swap used
 DISK_WARN=20; DISK_CRIT=10   # GB free on the data volume
-GPU_PAT='whisper-cli|mlx_worker|ic_test.py|indic_transcribe|onnxruntime'
+GPU_PAT='whisper-cli|mlx_worker|indic_worker'
 DL_PAT='hf download|huggingface_hub hf|curl -fL|yt-dlp'
 
 level() { # value warn crit lower_is_worse

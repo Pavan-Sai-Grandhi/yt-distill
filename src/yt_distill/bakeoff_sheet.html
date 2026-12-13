@@ -1,0 +1,100 @@
+<!doctype html><html lang="en" data-lavish-annotate="off"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>ASR bake-off sheet</title><style>
+:root{--bg:#fff;--fg:#1d1d1f;--mut:#6e6e73;--card:#f5f5f7;--line:#d2d2d7;--acc:#0a66c2;--bad:#ffd6d6;--badfg:#9b1c1c;--sel:#0a66c2}
+@media (prefers-color-scheme:dark){:root{--bg:#111;--fg:#f2f2f2;--mut:#a1a1a6;--card:#1c1c1e;--line:#3a3a3c;--acc:#5aa9ff;--bad:#5c1f1f;--badfg:#ffb4b4;--sel:#5aa9ff}}
+*{box-sizing:border-box} body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,system-ui,sans-serif}
+main{max-width:1100px;margin:auto} h1{font-size:1.4rem;margin:0 0 4px} .mut,.t{color:var(--mut)} a{color:var(--acc)}
+section{border-top:1px solid var(--line);padding:16px 0} h2{margin:0;font-size:1.1rem} audio{width:100%;margin:8px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.out{background:var(--card);border-radius:10px;padding:12px;min-width:0;border:2px solid transparent}
+.out.best{border-color:var(--sel)} .out p{margin:8px 0 0;overflow-wrap:anywhere}
+.pick{cursor:pointer} .count{float:right;color:var(--mut);font-size:.85rem}
+.w{cursor:pointer;border-radius:3px;padding:0 1px} .w:hover{outline:1px dashed var(--mut)}
+.w.bad{background:var(--bad);color:var(--badfg);text-decoration:line-through}
+textarea{width:100%;margin-top:10px;min-height:2.6em;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit}
+.bar{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:12px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff} #out{width:100%;display:none}
+</style></head><body><main>
+<h1>ASR bake-off: which output is closest?</h1>
+<p class="mut">For each clip: play the audio, <b>pick the closest output</b>, and <b>click any wrong word</b> to mark it (click again to unmark).
+Labels are shuffled per clip. Your marks are saved in this browser, so you can stop and come back.</p>
+{{CARDS}}
+<div class="bar"><button class="primary" id="send">Send feedback to Claude</button><button id="copy">Copy as text</button>
+<span id="status" class="mut" role="status"></span><textarea id="out" readonly></textarea></div>
+</main><script>
+const KEY = "ytd-bakeoff";
+const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
+const save = (st) => { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch {} };
+let st = load();
+const clips = [...document.querySelectorAll(".clip")];
+
+function counts(out) {
+  const ws = out.querySelectorAll(".w"), bad = out.querySelectorAll(".w.bad").length;
+  out.querySelector(".count").textContent = `${bad} wrong / ${ws.length} words`;
+}
+function persist(clip) {
+  const id = clip.dataset.clip, outs = [...clip.querySelectorAll(".out")];
+  st[id] = {
+    best: clip.querySelector("input:checked")?.value || null,
+    note: clip.querySelector("textarea").value,
+    wrong: Object.fromEntries(outs.map(o => [o.dataset.label, [...o.querySelectorAll(".w")].flatMap((w, i) => w.classList.contains("bad") ? [i] : [])])),
+  };
+  save(st);
+}
+for (const clip of clips) {
+  const saved = st[clip.dataset.clip] || {};
+  for (const out of clip.querySelectorAll(".out")) {
+    const idx = new Set((saved.wrong || {})[out.dataset.label] || []);
+    out.querySelectorAll(".w").forEach((w, i) => {
+      if (idx.has(i)) w.classList.add("bad");
+      w.addEventListener("click", () => { w.classList.toggle("bad"); counts(out); persist(clip); });
+    });
+    const r = out.querySelector("input");
+    if (saved.best === out.dataset.label) { r.checked = true; out.classList.add("best"); }
+    r.addEventListener("change", () => {
+      clip.querySelectorAll(".out").forEach(o => o.classList.toggle("best", o === out)); persist(clip);
+    });
+    counts(out);
+  }
+  const ta = clip.querySelector("textarea");
+  ta.value = saved.note || "";
+  ta.addEventListener("input", () => persist(clip));
+}
+function summary() {
+  const items = [], lines = [];
+  clips.forEach((clip, n) => {
+    const id = clip.dataset.clip, s = st[id] || {};
+    const outs = [...clip.querySelectorAll(".out")].map(o => ({
+      label: o.dataset.label, words: o.querySelectorAll(".w").length,
+      wrong: [...o.querySelectorAll(".w.bad")].map(w => w.textContent),
+    }));
+    if (!s.best && !outs.some(o => o.wrong.length) && !s.note) return;
+    items.push({ clip: id, best: s.best, note: s.note || "", outputs: outs });
+    lines.push(`Clip ${n + 1} (${id}): closest=${s.best || "?"}; ` +
+      outs.map(o => `${o.label} ${o.wrong.length}/${o.words} wrong` + (o.wrong.length ? ` [${o.wrong.join(", ")}]` : "")).join("; ") +
+      (s.note ? `; note: ${s.note}` : ""));
+  });
+  return { items, text: lines.join("\n") };
+}
+const status = (m) => document.getElementById("status").textContent = m;
+document.getElementById("send").addEventListener("click", () => {
+  const { items, text } = summary();
+  if (!items.length) return status("Nothing judged yet.");
+  if (window.lavish?.queuePrompt) {
+    window.lavish.queuePrompt("Bake-off judgements (blind labels; map with bakeoff/blind_key.json), record and score them:\n" + text,
+      { tag: "bakeoff", text: `Judged ${items.length} clip(s)`, data: { items } });
+    window.lavish.sendQueuedPrompts?.();
+    status(`Sent ${items.length} clip(s).`);
+  } else {
+    const o = document.getElementById("out"); o.value = text; o.style.display = "block"; o.select();
+    status("Not opened through Lavish: copy this text and paste it in the chat.");
+  }
+});
+document.getElementById("copy").addEventListener("click", async () => {
+  const { items, text } = summary();
+  if (!items.length) return status("Nothing judged yet.");
+  try { await navigator.clipboard.writeText(text); status("Copied. Paste it in the chat."); }
+  catch { const o = document.getElementById("out"); o.value = text; o.style.display = "block"; o.select(); status("Copy the text below."); }
+});
+</script></body></html>

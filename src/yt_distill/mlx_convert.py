@@ -10,12 +10,23 @@ import sys
 from pathlib import Path
 
 RENAMES = [
-    (r"^model\.", ""), (r"\.layers\.", ".blocks."), (r"\.self_attn\.", ".attn."), (r"\.encoder_attn\.", ".cross_attn."),
-    (r"\.q_proj\.", ".query."), (r"\.k_proj\.", ".key."), (r"\.v_proj\.", ".value."), (r"\.out_proj\.", ".out."),
-    (r"\.self_attn_layer_norm\.", ".attn_ln."), (r"\.encoder_attn_layer_norm\.", ".cross_attn_ln."),
-    (r"\.fc1\.", ".mlp1."), (r"\.fc2\.", ".mlp2."), (r"\.final_layer_norm\.", ".mlp_ln."),
-    (r"^encoder\.layer_norm\.", "encoder.ln_post."), (r"^decoder\.layer_norm\.", "decoder.ln."),
-    (r"^decoder\.embed_tokens\.", "decoder.token_embedding."), (r"^decoder\.embed_positions\.weight$", "decoder.positional_embedding"),
+    (r"^model\.", ""),
+    (r"\.layers\.", ".blocks."),
+    (r"\.self_attn\.", ".attn."),
+    (r"\.encoder_attn\.", ".cross_attn."),
+    (r"\.q_proj\.", ".query."),
+    (r"\.k_proj\.", ".key."),
+    (r"\.v_proj\.", ".value."),
+    (r"\.out_proj\.", ".out."),
+    (r"\.self_attn_layer_norm\.", ".attn_ln."),
+    (r"\.encoder_attn_layer_norm\.", ".cross_attn_ln."),
+    (r"\.fc1\.", ".mlp1."),
+    (r"\.fc2\.", ".mlp2."),
+    (r"\.final_layer_norm\.", ".mlp_ln."),
+    (r"^encoder\.layer_norm\.", "encoder.ln_post."),
+    (r"^decoder\.layer_norm\.", "decoder.ln."),
+    (r"^decoder\.embed_tokens\.", "decoder.token_embedding."),
+    (r"^decoder\.embed_positions\.weight$", "decoder.positional_embedding"),
 ]
 
 
@@ -29,10 +40,18 @@ def mlx_key(key: str) -> str | None:
 
 
 def dims(config: dict) -> dict:
-    return {"n_mels": config["num_mel_bins"], "n_audio_ctx": config["max_source_positions"], "n_audio_state": config["d_model"],
-            "n_audio_head": config["encoder_attention_heads"], "n_audio_layer": config["encoder_layers"],
-            "n_vocab": config["vocab_size"], "n_text_ctx": config["max_target_positions"], "n_text_state": config["d_model"],
-            "n_text_head": config["decoder_attention_heads"], "n_text_layer": config["decoder_layers"]}
+    return {
+        "n_mels": config["num_mel_bins"],
+        "n_audio_ctx": config["max_source_positions"],
+        "n_audio_state": config["d_model"],
+        "n_audio_head": config["encoder_attention_heads"],
+        "n_audio_layer": config["encoder_layers"],
+        "n_vocab": config["vocab_size"],
+        "n_text_ctx": config["max_target_positions"],
+        "n_text_state": config["d_model"],
+        "n_text_head": config["decoder_attention_heads"],
+        "n_text_layer": config["decoder_layers"],
+    }
 
 
 def main() -> None:
@@ -44,7 +63,7 @@ def main() -> None:
     weights = {}
     for f in sorted(src.glob("*.safetensors")):
         st = safe_open(str(f), framework="numpy")
-        for k in st.keys():
+        for k in st.keys():  # noqa: SIM118 (safe_open is not a dict)
             if (name := mlx_key(k)) is None:
                 continue
             v = st.get_tensor(k).astype(np.float16)  # one tensor at a time: the fp32 shards are 6 GB

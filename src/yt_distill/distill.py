@@ -5,8 +5,9 @@ import re
 import subprocess
 from pathlib import Path
 
-from .asr import fmt_ts
-from .paths import GLOSSARY, KB, PROMPTS
+from .paths import GLOSSARY, KB, PROMPTS, write_atomic
+from .timecode import Span, fmt_ts
+from .youtube import VideoMeta
 
 CLAUDE_MODEL = os.environ.get("YT_DISTILL_CLAUDE_MODEL", "sonnet")
 LANGUAGES = {"te": "Telugu", "hi": "Hindi", "ta": "Tamil", "kn": "Kannada", "ml": "Malayalam"}
@@ -17,13 +18,38 @@ def _fill(template: str, **values: str) -> str:
     return re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1), m.group(0)), template)
 
 
+def _prompt(name: str, **values: str) -> str:
+    return _fill((PROMPTS / name).read_text(), **values)
+
+
+def _glossary() -> str:
+    return GLOSSARY.read_text() if GLOSSARY.exists() else "(none)"
+
+
+def _language(code: str) -> str:
+    return LANGUAGES.get(code, code)
+
+
 def claude(prompt: str) -> str:
     out = subprocess.run(
         [
-            "claude", "-p", "--model", CLAUDE_MODEL, "--tools", "", "--output-format", "text",
-            "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "",
+            "claude",
+            "-p",
+            "--model",
+            CLAUDE_MODEL,
+            "--tools",
+            "",
+            "--output-format",
+            "text",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
         ],
-        input=prompt, capture_output=True, text=True, check=False,
+        input=prompt,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if out.returncode != 0 or not out.stdout.strip():
         # Usage-limit and auth messages arrive on stdout, not stderr.
@@ -35,7 +61,19 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "untitled"
 
 
-def note_path(meta: dict) -> Path:
+def part_meta(meta: VideoMeta, span: Span) -> VideoMeta:
+    """Metadata for notes on one span of a video: title, link and chapters narrowed to it."""
+    chapters = meta.get("chapters") or []
+    ends = [c["start"] for c in chapters[1:]] + [float("inf")]
+    return meta | VideoMeta(
+        title=f"{meta['title']} ({span.label})",
+        url=f"{meta['url']}&t={int(span.start)}",
+        span=span.tag,
+        chapters=[c for c, end in zip(chapters, ends, strict=True) if c["start"] < span.end and end > span.start],
+    )
+
+
+def note_path(meta: VideoMeta) -> Path:
     channel = _slug(meta.get("channel_handle") or meta.get("channel") or "unknown")
     span = f".{meta['span']}" if meta.get("span") else ""
     return KB / "videos" / channel / f"{meta.get('upload_date') or 'undated'}-{meta['id']}{span}.md"
@@ -49,53 +87,45 @@ def mixed_script(transcript: str, language: str) -> str:
     lines = transcript.splitlines()
     out = []
     for i in range(0, len(lines), MIXED_BATCH_LINES):
-        batch = lines[i:i + MIXED_BATCH_LINES]
-        rewritten = claude(_fill(
-            (PROMPTS / "mixed-script.md").read_text(),
-            language=LANGUAGES.get(language, language),
-            glossary=GLOSSARY.read_text() if GLOSSARY.exists() else "(none)",
-            transcript="\n".join(batch),
-        )).splitlines()
-        rewritten = [l for l in rewritten if l.strip()]
+        batch = lines[i : i + MIXED_BATCH_LINES]
+        prompt = _prompt("mixed-script.md", language=_language(language), glossary=_glossary(), transcript="\n".join(batch))
+        rewritten = claude(prompt).splitlines()
+        rewritten = [line for line in rewritten if line.strip()]
         # Never lose speech to a rewrite: if lines went missing, keep the original batch.
         out += rewritten if len(rewritten) >= len(batch) * 0.95 else batch
     return "\n".join(out)
 
 
-def distill_video(meta: dict, transcript: str, language: str) -> Path:
+def distill_video(meta: VideoMeta, transcript: str, language: str) -> Path:
     chapters = "".join(f"- [{fmt_ts(c['start'])}] {c['title']}\n" for c in meta.get("chapters", []))
-    prompt = _fill(
-        (PROMPTS / "distill-video.md").read_text(),
-        language=LANGUAGES.get(language, language),
-        title=meta["title"], channel=meta.get("channel") or "", url=meta["url"],
-        upload_date=meta.get("upload_date") or "unknown",
-        chapters=f"Chapters:\n{chapters}" if chapters else "",
-        glossary=GLOSSARY.read_text() if GLOSSARY.exists() else "(none)",
-        transcript=transcript,
+    body = claude(
+        _prompt(
+            "distill-video.md",
+            language=_language(language),
+            title=meta["title"],
+            channel=meta.get("channel") or "",
+            url=meta["url"],
+            upload_date=meta.get("upload_date") or "unknown",
+            chapters=f"Chapters:\n{chapters}" if chapters else "",
+            glossary=_glossary(),
+            transcript=transcript,
+        )
     )
-    body = claude(prompt)
+    front = {"video_id": meta["id"], "url": meta["url"], "channel": meta.get("channel"), "upload_date": meta.get("upload_date")}
+    if meta.get("span"):
+        front["span"] = meta["span"]
+    header = "---\n" + "".join(f"{k}: {v}\n" for k, v in front.items()) + f"---\n\n# {meta['title']}\n\n"
     path = note_path(meta)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    header = (
-        f"---\nvideo_id: {meta['id']}\nurl: {meta['url']}\nchannel: {meta.get('channel')}\n"
-        f"upload_date: {meta.get('upload_date')}\n" + (f"span: {meta['span']}\n" if meta.get("span") else "")
-        + f"---\n\n# {meta['title']}\n\n"
-    )
-    path.write_text(header + body + "\n")
+    write_atomic(path, header + body + "\n")
     return path
 
 
 def synthesize(kind: str, title: str, notes: list[Path], language: str, channel: str) -> Path:
     joined = "\n\n".join(f"=== Video {i}: {p.read_text()}" for i, p in enumerate(notes, 1))
-    prompt = _fill(
-        (PROMPTS / "synthesize-playlist.md").read_text(),
-        kind=kind, title=title, language=LANGUAGES.get(language, language), notes=joined,
-    )
-    body = claude(prompt)
+    body = claude(_prompt("synthesize-playlist.md", kind=kind, title=title, language=_language(language), notes=joined))
     path = KB / "playlists" / _slug(channel) / f"{_slug(title)}.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
     index = "\n".join(f"{i}. [{_title_of(p)}](../../videos/{p.parent.name}/{p.name})" for i, p in enumerate(notes, 1))
-    path.write_text(f"# {title}\n\n{body}\n\n## Videos\n\n{index}\n")
+    write_atomic(path, f"# {title}\n\n{body}\n\n## Videos\n\n{index}\n")
     return path
 
 
