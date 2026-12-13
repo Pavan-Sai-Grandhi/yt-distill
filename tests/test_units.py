@@ -1,4 +1,7 @@
-from yt_distill import asr, bakeoff, cli, distill, mlx_convert, youtube
+import pytest
+
+
+from yt_distill import asr, bakeoff, cli, distill, mlx_convert, pipeline, youtube
 
 
 def test_pack_merges_short_spans_and_splits_long_ones():
@@ -108,3 +111,37 @@ def test_mixed_script_keeps_original_batch_if_lines_are_lost(monkeypatch):
     monkeypatch.setattr(distill, "claude", lambda prompt: next(replies))
     text = "[00:01] a\n[00:02] b\n[00:03] c\n[00:04] d"
     assert distill.mixed_script(text, "te").splitlines() == ["[00:01] a in Latin", "[00:02] b in Latin", "[00:03] c", "[00:04] d"]
+
+
+def test_parse_ts():
+    assert asr.parse_ts("750") == 750 and asr.parse_ts("12:30") == 750 and asr.parse_ts("1:02:03") == 3723
+    for bad in ("", "1:2:3:4", "12m", "-5"):
+        with pytest.raises(ValueError):
+            asr.parse_ts(bad)
+
+
+def test_range_flags_reach_the_pipeline(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli.pipeline, "run", lambda *a: seen.setdefault("args", a) and 0)
+    cli.main(["https://youtu.be/x", "--from", "12:30", "--to", "25:00"])
+    assert seen["args"][-2:] == (750, 1500)
+
+
+def test_part_meta_narrows_title_link_and_chapters():
+    meta = {"id": "x", "title": "T", "url": "https://www.youtube.com/watch?v=x",
+            "chapters": [{"start": 0, "title": "a"}, {"start": 600, "title": "b"}, {"start": 1200, "title": "c"}, {"start": 1800, "title": "d"}]}
+    part = pipeline.part_meta(meta, youtube.Span(750, 1500))
+    assert part["title"] == "T (12:30–25:00)" and part["url"].endswith("&t=750") and part["span"] == "750-1500"
+    assert [c["title"] for c in part["chapters"]] == ["b", "c"]
+    assert distill.note_path(part | {"upload_date": "20260101"}).name == "20260101-x.750-1500.md"
+
+
+def test_span_cuts_whole_audio_but_not_a_downloaded_slice(tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "video_dir", lambda vid: tmp_path)
+    calls = []
+    monkeypatch.setattr(asr, "transcribe", lambda audio, m, l, cut, offset: calls.append((audio.name, cut, offset)) or [])
+    span = youtube.Span(750, 1500)
+    pipeline.transcript_for({"id": "x"}, tmp_path / "audio.opus", "vaani", "te", span)
+    pipeline.transcript_for({"id": "x"}, tmp_path / "audio.750-1500.opus", "vaani", "te", span, force=True)
+    assert calls == [("audio.opus", (750, 750), 750), ("audio.750-1500.opus", None, 750)]
+    assert (tmp_path / "transcript.te.vaani.750-1500.json").exists()

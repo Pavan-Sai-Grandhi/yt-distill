@@ -37,7 +37,8 @@ def _slug(text: str) -> str:
 
 def note_path(meta: dict) -> Path:
     channel = _slug(meta.get("channel_handle") or meta.get("channel") or "unknown")
-    return KB / "videos" / channel / f"{meta.get('upload_date') or 'undated'}-{meta['id']}.md"
+    span = f".{meta['span']}" if meta.get("span") else ""
+    return KB / "videos" / channel / f"{meta.get('upload_date') or 'undated'}-{meta['id']}{span}.md"
 
 
 MIXED_BATCH_LINES = 150  # keeps each rewrite well inside the output-token limit
@@ -77,7 +78,8 @@ def distill_video(meta: dict, transcript: str, language: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     header = (
         f"---\nvideo_id: {meta['id']}\nurl: {meta['url']}\nchannel: {meta.get('channel')}\n"
-        f"upload_date: {meta.get('upload_date')}\n---\n\n# {meta['title']}\n\n"
+        f"upload_date: {meta.get('upload_date')}\n" + (f"span: {meta['span']}\n" if meta.get("span") else "")
+        + f"---\n\n# {meta['title']}\n\n"
     )
     path.write_text(header + body + "\n")
     return path

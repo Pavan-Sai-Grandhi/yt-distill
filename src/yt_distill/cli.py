@@ -7,8 +7,16 @@ USAGE_EXAMPLES = """examples:
   yt-distill https://www.youtube.com/watch?v=VIDEO_ID
   yt-distill "https://www.youtube.com/playlist?list=PLAYLIST_ID" --limit 3
   yt-distill "https://www.youtube.com/watch?v=VIDEO_ID" --lang hi          Hindi / Hinglish
+  yt-distill "https://www.youtube.com/watch?v=VIDEO_ID" --from 12:30 --to 25:00   only that part
   yt-distill bakeoff prepare URL1 URL2 ...   then   yt-distill bakeoff score
 """
+
+
+def _ts(text: str) -> float:
+    try:
+        return asr.parse_ts(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,6 +32,8 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--lang", default="te", help="spoken language: te (default), hi, or any Whisper code; 'auto' detects per chunk (turbo only)")
     d.add_argument("--model", choices=asr.ASR_MODELS, help="ASR model family (default: best for --lang)")
     d.add_argument("--limit", type=int, help="only the first N videos")
+    d.add_argument("--from", dest="start", type=_ts, help="single video: start at this time (12:30, 1:02:03 or seconds)")
+    d.add_argument("--to", dest="end", type=_ts, help="single video: stop at this time (default: the end)")
     d.add_argument("--transcribe-only", action="store_true", help="skip the Claude notes step")
     d.add_argument("--force", action="store_true", help="redo transcripts and notes even if cached")
     d.add_argument("--dry-run", action="store_true", help="list the videos and total hours, then stop")
@@ -41,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
 
     a = p.parse_args(argv)
     if a.cmd == "distill":
-        return pipeline.run(a.url, a.model, a.lang, a.limit, not a.transcribe_only, a.force, a.dry_run)
+        return pipeline.run(a.url, a.model, a.lang, a.limit, not a.transcribe_only, a.force, a.dry_run, a.start, a.end)
     if a.action == "prepare":
         bakeoff.prepare(a.urls, a.start, a.length, a.lang)
     elif a.action == "sheet":

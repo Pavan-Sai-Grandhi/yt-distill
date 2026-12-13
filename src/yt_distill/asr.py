@@ -117,12 +117,14 @@ def pack(spans: list[tuple[float, float]], max_len: float | None = None) -> list
     return padded
 
 
-def transcribe(audio: Path, model: str, language: str = "te") -> list[dict]:
-    """Return [{start, end, text}] in seconds, one entry per speech chunk."""
+def transcribe(audio: Path, model: str, language: str = "te",
+               cut: tuple[float, float] | None = None, offset: float = 0) -> list[dict]:
+    """Return [{start, end, text}] in seconds, one entry per speech chunk.
+    cut=(start, length) transcribes only that slice of the file; offset is added to every timestamp."""
     with gpu_lock(), tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         wav = tmp / "a.wav"
-        to_wav(audio, wav)
+        to_wav(audio, wav, *(cut or ()))
         chunks = pack(speech_spans(wav))
         files = []
         with wave.open(str(wav)) as w:
@@ -141,7 +143,7 @@ def transcribe(audio: Path, model: str, language: str = "te") -> list[dict]:
         else:
             texts = _whisper(files, model, language)
         return [
-            {"start": round(a, 2), "end": round(b, 2), "text": t}
+            {"start": round(offset + a, 2), "end": round(offset + b, 2), "text": t}
             for (a, b), t in zip(chunks, texts) if t
         ]
 
@@ -185,6 +187,14 @@ def quality(segments: list[dict], duration: float | None) -> dict:
 def fmt_ts(seconds: float) -> str:
     s = int(seconds)
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:02d}:{s % 60:02d}"
+
+
+def parse_ts(text: str) -> float:
+    """'750', '12:30' or '1:02:03' → seconds."""
+    parts = text.strip().split(":")
+    if not 1 <= len(parts) <= 3 or not all(p.replace(".", "", 1).isdigit() for p in parts):
+        raise ValueError(f"not a timestamp: {text!r} (use 12:30, 1:02:03 or seconds)")
+    return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
 
 
 def as_text(segments: list[dict]) -> str:

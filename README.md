@@ -18,9 +18,10 @@ yt-distill "https://www.youtube.com/playlist?list=PLAYLIST_ID" --dry-run   # cou
 yt-distill "https://www.youtube.com/playlist?list=PLAYLIST_ID" --limit 3   # first 3 videos
 yt-distill "https://www.youtube.com/@channel"                             # a whole channel's uploads
 yt-distill "https://www.youtube.com/watch?v=VIDEO_ID" --lang hi           # Hindi / Hinglish
+yt-distill "https://www.youtube.com/watch?v=VIDEO_ID" --from 12:30 --to 25:00   # only that part
 ```
 
-Flags: `--lang` (spoken language: `te` default, `hi`, any Whisper code, or `auto` = per-chunk detection with turbo), `--model` (override the per-language default), `--transcribe-only` (skip the notes), `--force` (redo cached work).
+Flags: `--from` / `--to` (one video only: transcribe and distill just that part; `12:30`, `1:02:03` or seconds, either may be left out), `--lang` (spoken language: `te` default, `hi`, any Whisper code, or `auto` = per-chunk detection with turbo), `--model` (override the per-language default), `--transcribe-only` (skip the notes), `--force` (redo cached work).
 
 **Languages:** the ASR model is chosen per language (`DEFAULT_MODEL` in `asr.py`): Telugu → Vaani Telugu, Hindi → see *Measured*, anything else → stock Whisper turbo. The language is never auto-detected for a whole video: Whisper's language ID labels code-mixed Telugu as English or Hindi, so pass `--lang` (`/distill` infers it from the channel and title script).
 
@@ -28,11 +29,13 @@ Output:
 
 | What | Where |
 |---|---|
-| Per-video notes (English, Telugu terms in brackets, `[mm:ss]` citations) | `kb/videos/<channel>/<date>-<id>.md` |
+| Per-video notes (English, Telugu terms in brackets, `[mm:ss]` citations) | `kb/videos/<channel>/<date>-<id>.md` (a part: `<date>-<id>.<from>-<to>.md`, in seconds) |
 | Playlist or channel course notes | `kb/playlists/<channel>/<title>.md` |
 | Timestamped transcript (native script) | `data/<id>/transcript.<lang>.<model>.md` |
 | Same, with English in English (Tinglish/Hinglish; fed to the notes) | `data/<id>/transcript.<lang>.<model>.mixed.md` |
-| Audio (Opus, ~45 MB/h) | `data/<id>/audio.opus` |
+| Audio (Opus, ~45 MB/h) | `data/<id>/audio.opus` (a part: `audio.<from>-<to>.opus`) |
+
+A part keeps the video's own timestamps and gets its own transcript files (`transcript.<lang>.<model>.<from>-<to>.*`). Only that part is downloaded, unless the whole audio is already cached, in which case it is cut from that.
 
 Every stage is cached by video ID, so re-running a URL only does the missing work. Only one transcription runs at a time on the machine (a lock in `models/.asr.lock`); a second run waits its turn. Several concurrent GPU jobs once froze a 16 GB Mac. The [glossary](glossary.md) of finance terms is fed into the notes prompt; add misheard terms to it as you find them.
 

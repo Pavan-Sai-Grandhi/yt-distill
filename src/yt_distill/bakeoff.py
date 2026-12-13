@@ -35,7 +35,7 @@ def prepare(urls: list[str], start: float | None, length: float, language: str) 
     for url in urls:
         try:
             vid = youtube.resolve(url).videos[0]["id"]
-            meta = youtube.fetch_audio(vid)
+            meta, audio = youtube.fetch_audio(vid)
         except Exception as e:  # one unavailable video shouldn't sink the rest
             print(f"✗ {url}: {e}")
             continue
@@ -44,7 +44,7 @@ def prepare(urls: list[str], start: float | None, length: float, language: str) 
         clip.mkdir(parents=True, exist_ok=True)
         wav = clip / "clip.wav"
         if not wav.exists():  # write-then-rename: an interrupted cut must not look finished
-            asr.to_wav(BAKEOFF.parent / "data" / vid / "audio.opus", clip / "clip.part.wav", at, length)
+            asr.to_wav(audio, clip / "clip.part.wav", at, length)
             (clip / "clip.part.wav").rename(wav)
         (clip / "source.json").write_text(json.dumps({"id": vid, "title": meta["title"], "url": f"{meta['url']}&t={int(at)}", "start": at, "length": length, "language": language}, ensure_ascii=False, indent=1))
         print(f"{clip.name}: {meta['title']}")
